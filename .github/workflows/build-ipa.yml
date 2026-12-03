@@ -36,6 +36,19 @@ jobs:
           xcode-select -p
           swift --version
 
+      - name: Run synthetic-data tests
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration Debug \
+            -destination 'platform=iOS Simulator,name=iPhone 16,OS=latest' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            test
+
       - name: Build app (unsigned)
         run: |
           set -euo pipefail

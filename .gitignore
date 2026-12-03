@@ -1,0 +1,19 @@
+.DS_Store
+build/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+
+# Private captures, credentials and signing inputs
+*.har
+*.ipa
+*.p12
+*.key
+*.mobileprovision
+.env
+.env.*
+Private/
+Secrets/
+LocalConfig.xcconfig
+MGControl/Private/
+MGControl/Secrets/

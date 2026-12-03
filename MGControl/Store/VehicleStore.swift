@@ -5,6 +5,18 @@ import SwiftUI
 @MainActor
 @Observable
 final class VehicleStore {
+    enum Mode {
+        case demo
+        case online
+    }
+
+    enum CommandPhase: Equatable {
+        case idle
+        case submitting
+        case waiting
+        case resultUnknown
+    }
+
     enum ToastStyle: Equatable {
         case success
         case error
@@ -18,138 +30,280 @@ final class VehicleStore {
     }
 
     private let service: VehicleServiceProtocol
+    private let authService: AuthService?
+    private let clock: MGClock
+    private let commandPollInterval: Duration
+    private let maximumCommandPolls: Int
+    private var sessionGeneration = 0
 
+    let mode: Mode
+    let capabilities: VehicleCapabilities
     var isLoggedIn = false
     var phoneNumber = ""
     var vehicle: Vehicle?
     var status: VehicleStatus?
     var alerts: [VehicleAlert] = []
     var isLoading = false
+    var isRefreshing = false
+    var isRequestingCode = false
     var busyTag: ControlTag?
+    var commandPhase: CommandPhase = .idle
     var toast: Toast?
 
-    init(service: VehicleServiceProtocol = MockVehicleService()) {
+    init(
+        service: VehicleServiceProtocol = MockVehicleService(),
+        authService: AuthService? = nil,
+        mode: Mode = .demo,
+        capabilities: VehicleCapabilities = .demo,
+        clock: MGClock = SystemMGClock(),
+        commandPollInterval: Duration = .seconds(1),
+        maximumCommandPolls: Int = 30
+    ) {
         self.service = service
+        self.authService = authService
+        self.mode = mode
+        self.capabilities = capabilities
+        self.clock = clock
+        self.commandPollInterval = commandPollInterval
+        self.maximumCommandPolls = maximumCommandPolls
     }
 
-    var isSending: Bool {
-        busyTag != nil
-    }
-
-    var unreadAlertCount: Int {
-        alerts.filter { !$0.isRead }.count
-    }
+    var isSending: Bool { busyTag != nil }
+    var unreadAlertCount: Int { alerts.filter { !$0.isRead }.count }
 
     var maskedPhone: String {
         guard phoneNumber.count == 11 else { return phoneNumber }
         return String(phoneNumber.prefix(3)) + "****" + String(phoneNumber.suffix(4))
     }
 
+    func restoreSession() async {
+        guard mode == .online, !isLoggedIn, !isLoading, let authService else { return }
+        isLoading = true
+        do {
+            _ = try await authService.validSession()
+            sessionGeneration += 1
+            isLoggedIn = true
+            isLoading = false
+            await loadAll()
+        } catch {
+            isLoading = false
+        }
+    }
+
     func login(phone: String, code: String) async {
         guard !isLoading else { return }
         isLoading = true
 
-        try? await Task.sleep(nanoseconds: 450_000_000)
+        do {
+            if mode == .online {
+                guard let authService else { throw AuthenticationError.configurationMissing }
+                _ = try await authService.login(phone: phone, code: code)
+            } else {
+                try await clock.sleep(for: .milliseconds(150))
+            }
+            sessionGeneration += 1
+            phoneNumber = phone
+            isLoggedIn = true
+            isLoading = false
+            await loadAll()
+        } catch {
+            isLoading = false
+            showToast(error.localizedDescription, style: .error)
+        }
+    }
 
-        phoneNumber = phone
-        isLoggedIn = true
-        isLoading = false
-
-        await loadAll()
+    func requestCode(phone: String, captcha: CaptchaValidation) async -> Bool {
+        guard mode == .online, let authService, !isRequestingCode else {
+            showToast(AuthenticationError.configurationMissing.localizedDescription, style: .error)
+            return false
+        }
+        isRequestingCode = true
+        defer { isRequestingCode = false }
+        do {
+            try await authService.requestCode(phone: phone, captcha: captcha)
+            showToast("验证码已发送", style: .success)
+            return true
+        } catch {
+            showToast(error.localizedDescription, style: .error)
+            return false
+        }
     }
 
     func logout() {
+        sessionGeneration += 1
         isLoggedIn = false
         phoneNumber = ""
         vehicle = nil
         status = nil
         alerts = []
+        busyTag = nil
+        commandPhase = .idle
+        isLoading = false
+        isRefreshing = false
+        let authService = self.authService
+        Task { await authService?.logout() }
     }
 
     func loadAll() async {
-        guard !isLoading else {
-            await refresh()
-            return
-        }
+        guard !isLoading else { return }
+        let generation = sessionGeneration
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            if sessionGeneration == generation { isLoading = false }
+        }
 
         do {
-            async let vehicleRequest = service.fetchVehicle()
-            async let statusRequest = service.fetchStatus()
-            async let alertsRequest = service.fetchAlerts()
-
-            let (fetchedVehicle, fetchedStatus, fetchedAlerts) = try await (vehicleRequest, statusRequest, alertsRequest)
+            let fetchedVehicle = try await service.fetchVehicle()
+            guard sessionGeneration == generation else { return }
             vehicle = fetchedVehicle
-            status = fetchedStatus
-            alerts = fetchedAlerts
+
+            async let statusRequest = service.fetchStatus()
+            if capabilities.alerts {
+                async let alertsRequest = service.fetchAlerts()
+                let (fetchedStatus, fetchedAlerts) = try await (statusRequest, alertsRequest)
+                guard sessionGeneration == generation else { return }
+                status = fetchedStatus
+                vehicle?.isOnline = fetchedStatus.isOnline
+                alerts = fetchedAlerts
+            } else {
+                let fetchedStatus = try await statusRequest
+                guard sessionGeneration == generation else { return }
+                status = fetchedStatus
+                vehicle?.isOnline = fetchedStatus.isOnline
+                alerts = []
+            }
         } catch {
-            showToast(error.localizedDescription, style: .error)
+            guard sessionGeneration == generation else { return }
+            handle(error)
         }
     }
 
     func refresh() async {
+        guard !isRefreshing else { return }
+        let generation = sessionGeneration
+        isRefreshing = true
+        defer {
+            if sessionGeneration == generation { isRefreshing = false }
+        }
         do {
-            status = try await service.fetchStatus()
+            let refreshed = try await service.fetchStatus()
+            guard sessionGeneration == generation else { return }
+            status = refreshed
+            vehicle?.isOnline = refreshed.isOnline
+            if capabilities.alerts {
+                alerts = try await service.fetchAlerts()
+            }
+            if commandPhase == .resultUnknown { commandPhase = .idle }
         } catch {
-            showToast(error.localizedDescription, style: .error)
+            guard sessionGeneration == generation else { return }
+            handle(error)
         }
     }
 
     func send(_ command: VehicleCommand, tag: ControlTag, successText: String) async {
         guard busyTag == nil else { return }
+        let generation = sessionGeneration
         busyTag = tag
-        applyLocally(command)
-        defer { busyTag = nil }
+        commandPhase = .submitting
+        defer {
+            if sessionGeneration == generation { busyTag = nil }
+        }
 
         do {
-            try await service.send(command)
+            let receipt = try await service.send(command)
+            guard sessionGeneration == generation else { return }
 
-            async let statusRequest = service.fetchStatus()
-            async let alertsRequest = service.fetchAlerts()
-
-            status = try await statusRequest
-            alerts = try await alertsRequest
-            showToast(successText, style: .success)
-        } catch {
-            showToast(error.localizedDescription, style: .error)
-            if let synced = try? await service.fetchStatus() {
-                status = synced
+            if receipt.eventID != nil {
+                commandPhase = .waiting
+                let result = try await waitForCommand(receipt, generation: generation)
+                guard sessionGeneration == generation else { return }
+                switch result {
+                case .succeeded:
+                    break
+                case .failed(let message):
+                    throw VehicleServiceError.rejected(message)
+                case .unknown, .pending:
+                    throw VehicleServiceError.resultUnknown
+                }
             }
+
+            commandPhase = .idle
+            showToast(successText, style: .success)
+            await syncStatusAfterCommand(generation: generation)
+        } catch {
+            guard sessionGeneration == generation else { return }
+            if isSubmissionUnavailable(error) {
+                commandPhase = .idle
+                handle(error)
+                return
+            }
+            if let serviceError = error as? VehicleServiceError,
+               case .rejected = serviceError {
+                commandPhase = .idle
+                handle(error)
+                return
+            }
+            commandPhase = .resultUnknown
+            showToast(VehicleServiceError.resultUnknown.localizedDescription, style: .error)
+            await syncStatusAfterCommand(generation: generation)
         }
     }
 
-    private func applyLocally(_ command: VehicleCommand) {
-        switch command {
-        case .lock:
-            status?.isLocked = true
-        case .unlock:
-            status?.isLocked = false
-        case .powerOn:
-            status?.isPoweredOn = true
-        case .powerOff:
-            status?.isPoweredOn = false
-        case .climate(let on):
-            status?.climateOn = on
-        case .temperature(let value):
-            status?.targetTemperature = min(max(value, 18), 30)
-            status?.climateOn = true
-        case .windows(let open):
-            status?.windowFL = open
-            status?.windowFR = open
-            status?.windowRL = open
-            status?.windowRR = open
-        case .trunk(let open):
-            status?.trunkOpen = open
-        case .horn, .flash:
-            break
+    private func syncStatusAfterCommand(generation: Int) async {
+        guard let synced = try? await service.fetchStatus(), sessionGeneration == generation else { return }
+        status = synced
+        vehicle?.isOnline = synced.isOnline
+        if capabilities.alerts, let syncedAlerts = try? await service.fetchAlerts() {
+            guard sessionGeneration == generation else { return }
+            alerts = syncedAlerts
         }
-        status?.lastUpdated = Date()
+    }
+
+    private func waitForCommand(
+        _ receipt: VehicleCommandReceipt,
+        generation: Int
+    ) async throws -> VehicleCommandExecution {
+        for _ in 0..<maximumCommandPolls {
+            try await clock.sleep(for: commandPollInterval)
+            try Task.checkCancellation()
+            guard sessionGeneration == generation else { throw CancellationError() }
+            do {
+                let result = try await service.fetchCommandResult(for: receipt)
+                if result != .pending { return result }
+            } catch {
+                throw VehicleServiceError.resultUnknown
+            }
+        }
+        return .unknown
+    }
+
+    private func isSubmissionUnavailable(_ error: Error) -> Bool {
+        if let serviceError = error as? VehicleServiceError,
+           case .unavailable = serviceError {
+            return true
+        }
+        if error is RequestSigningError || error is AuthenticationError { return true }
+        return false
+    }
+
+    private func handle(_ error: Error) {
+        if let authError = error as? AuthenticationError {
+            switch authError {
+            case .signInRequired, .sessionExpired:
+                isLoggedIn = false
+            case .configurationMissing:
+                break
+            }
+        }
+        showToast(error.localizedDescription, style: .error)
     }
 
     func toggleLock() async {
-        guard let status else { return }
-        if status.isLocked {
+        guard let isLocked = status?.isLocked else {
+            showToast("当前车锁状态未知，请先刷新", style: .error)
+            return
+        }
+        if isLocked {
             await send(.unlock, tag: .lock, successText: "车门已解锁")
         } else {
             await send(.lock, tag: .lock, successText: "车门已上锁")
@@ -157,20 +311,20 @@ final class VehicleStore {
     }
 
     func togglePower() async {
-        guard let status else { return }
-        if status.isPoweredOn {
-            await send(.powerOff, tag: .power, successText: "车辆已下电熄火")
-        } else {
-            await send(.powerOn, tag: .power, successText: "车辆已远程启动")
-        }
+        guard let isPoweredOn = status?.isPoweredOn else { return }
+        await send(
+            isPoweredOn ? .powerOff : .powerOn,
+            tag: .power,
+            successText: isPoweredOn ? "车辆已下电熄火" : "车辆已远程启动"
+        )
     }
 
     func toggleClimate() async {
-        guard let status else { return }
+        guard let climateOn = status?.climateOn else { return }
         await send(
-            .climate(on: !status.climateOn),
+            .climate(on: !climateOn),
             tag: .climate,
-            successText: status.climateOn ? "空调已关闭" : "空调已开启"
+            successText: climateOn ? "空调已关闭" : "空调已开启"
         )
     }
 
@@ -179,8 +333,8 @@ final class VehicleStore {
     }
 
     func toggleWindows() async {
-        guard let status else { return }
-        let willOpen = status.openWindowCount == 0
+        guard let openWindowCount = status?.openWindowCount else { return }
+        let willOpen = openWindowCount == 0
         await send(
             .windows(open: willOpen),
             tag: .windows,
@@ -189,13 +343,21 @@ final class VehicleStore {
     }
 
     func toggleTrunk() async {
-        guard let status else { return }
-        let willOpen = !status.trunkOpen
+        guard let trunkOpen = status?.trunkOpen else { return }
         await send(
-            .trunk(open: willOpen),
+            .trunk(open: !trunkOpen),
             tag: .trunk,
-            successText: willOpen ? "后备箱已打开" : "后备箱已关闭"
+            successText: trunkOpen ? "后备箱已关闭" : "后备箱已打开"
         )
+    }
+
+    func toggleSentry() async {
+        guard let value = status?.sentryModeStatus, value == 1 || value == 2 else {
+            showToast("当前哨兵模式状态未知，请先刷新", style: .error)
+            return
+        }
+        let willEnable = value == 1
+        await send(.sentry(enabled: willEnable), tag: .sentry, successText: willEnable ? "哨兵模式已开启" : "哨兵模式已关闭")
     }
 
     func horn() async {
@@ -207,11 +369,12 @@ final class VehicleStore {
     }
 
     func markAlertsRead() async {
+        guard capabilities.alertRead else { return }
         do {
             try await service.markAlertsRead()
             alerts = try await service.fetchAlerts()
         } catch {
-            showToast(error.localizedDescription, style: .error)
+            handle(error)
         }
     }
 

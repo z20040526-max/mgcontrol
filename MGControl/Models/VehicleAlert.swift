@@ -14,6 +14,7 @@ struct VehicleAlert: Identifiable, Equatable {
     var date: Date
     var level: Level
     var isRead: Bool
+    var imageURL: URL?
 
     init(
         id: UUID = UUID(),
@@ -22,7 +23,8 @@ struct VehicleAlert: Identifiable, Equatable {
         message: String,
         date: Date = Date(),
         level: Level,
-        isRead: Bool = false
+        isRead: Bool = false,
+        imageURL: URL? = nil
     ) {
         self.id = id
         self.code = code
@@ -31,6 +33,7 @@ struct VehicleAlert: Identifiable, Equatable {
         self.date = date
         self.level = level
         self.isRead = isRead
+        self.imageURL = imageURL
     }
 
     static let samples: [VehicleAlert] = [

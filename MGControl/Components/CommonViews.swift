@@ -197,6 +197,17 @@ struct AlertRow: View {
                     .font(.caption)
                     .foregroundStyle(Color.mgGray)
                     .fixedSize(horizontal: false, vertical: true)
+                if let imageURL = alert.imageURL {
+                    AsyncImage(url: imageURL) { phase in
+                        if let image = phase.image {
+                            image.resizable().scaledToFill()
+                                .frame(width: 112, height: 72)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                    }
+                    .frame(width: 112, height: 72)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.mgBackground))
+                }
                 Text(alert.date.formatted(date: .numeric, time: .shortened))
                     .font(.caption2)
                     .foregroundStyle(Color.mgGray.opacity(0.8))

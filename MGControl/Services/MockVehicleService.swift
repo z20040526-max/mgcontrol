@@ -2,13 +2,13 @@ import Foundation
 
 actor MockVehicleService: VehicleServiceProtocol {
     private let vehicle = Vehicle.demo
-    private var status = VehicleStatus()
+    private var status = VehicleStatus.demo
     private var alerts = VehicleAlert.samples
     private let latencyNanos: UInt64 = 650_000_000
 
     func fetchVehicle() async throws -> Vehicle {
         try await delay()
-        guard vehicle.isOnline else { throw VehicleServiceError.offline }
+        guard vehicle.isOnline == true else { throw VehicleServiceError.offline }
         return vehicle
     }
 
@@ -23,7 +23,7 @@ actor MockVehicleService: VehicleServiceProtocol {
         return alerts
     }
 
-    func send(_ command: VehicleCommand) async throws {
+    func send(_ command: VehicleCommand) async throws -> VehicleCommandReceipt {
         try await delay()
 
         switch command {
@@ -47,12 +47,19 @@ actor MockVehicleService: VehicleServiceProtocol {
             status.windowRR = open
         case .trunk(let open):
             status.trunkOpen = open
+        case .sentry(let enabled):
+            status.sentryModeStatus = enabled ? 2 : 1
         case .horn, .flash:
             break
         }
 
         status.lastUpdated = Date()
         syncDynamicAlerts()
+        return .completed
+    }
+
+    func fetchCommandResult(for receipt: VehicleCommandReceipt) async throws -> VehicleCommandExecution {
+        .succeeded
     }
 
     func markAlertsRead() async throws {
@@ -63,16 +70,17 @@ actor MockVehicleService: VehicleServiceProtocol {
     }
 
     private func syncDynamicAlerts() {
+        let openWindows = status.openWindowCount ?? 0
         upsertAlert(
             code: "window",
-            active: status.openWindowCount > 0,
+            active: openWindows > 0,
             title: "车窗未关闭",
-            message: "检测到 \(status.openWindowCount) 扇车窗处于开启状态，建议及时关闭。",
+            message: "检测到 \(openWindows) 扇车窗处于开启状态，建议及时关闭。",
             level: .warning
         )
         upsertAlert(
             code: "trunk",
-            active: status.trunkOpen,
+            active: status.trunkOpen == true,
             title: "后备箱未关闭",
             message: "后备箱当前处于打开状态，请确认是否已关闭。",
             level: .warning
